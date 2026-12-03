@@ -84,6 +84,7 @@ pub struct Background {
 
 pub struct SelectorOptions {
     pub mode: SelectorMode,
+    pub float: FloatMode,
     pub no_confirm: bool,
     pub scroll: bool,
     pub interval: Duration,
@@ -98,6 +99,28 @@ pub struct SelectorOptions {
 pub enum SelectorMode {
     Screenshot,
     Magnifier,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatMode {
+    Unavailable,
+    Available,
+    Requested,
+}
+
+impl FloatMode {
+    fn hint(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Unavailable => None,
+            Self::Available => Some(("f", "float")),
+            Self::Requested => Some(("f", "float on")),
+        }
+    }
+}
+
+pub struct SelectedCapture {
+    pub image: ImageBuffer,
+    pub float: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -123,7 +146,7 @@ struct Surface {
     logical_width: u32,
     logical_height: u32,
     configured: bool,
-    frame_pending: bool,
+    frame_pending: Option<Phase>,
     redraw_pending: bool,
     with_cursor: ImageBuffer,
     without_cursor: ImageBuffer,
@@ -162,7 +185,7 @@ struct ScrollState {
     bar: Option<PixelRect>,
     output: OutputInfo,
     interval: Duration,
-    next_tick: Instant,
+    next_tick: Option<Instant>,
     stitcher: Option<Stitcher>,
     kept: usize,
     previous_signature: Vec<f32>,
@@ -196,6 +219,7 @@ struct SelectorState {
     magnifier: bool,
     zoom: u8,
     color_format: ColorFormat,
+    float: FloatMode,
     no_confirm: bool,
     phase: Phase,
     scroll: Option<ScrollState>,
@@ -212,7 +236,7 @@ pub fn select_region(
     backgrounds: Vec<Background>,
     options: SelectorOptions,
     capture: &mut dyn CaptureSource,
-) -> Result<Option<ImageBuffer>> {
+) -> Result<Option<SelectedCapture>> {
     let connection = Connection::connect_to_env()
         .map_err(|err| Error::Wayland(format!("selector connect: {err}")))?;
     let (globals, mut event_queue) = registry_queue_init::<SelectorState>(&connection)
@@ -254,6 +278,7 @@ pub fn select_region(
         magnifier: options.magnifier || options.mode == SelectorMode::Magnifier,
         zoom: options.zoom.clamp(1, 5),
         color_format: ColorFormat::Hex,
+        float: options.float,
         no_confirm: options.no_confirm,
         phase: match options.mode {
             SelectorMode::Screenshot => Phase::Select,
@@ -305,7 +330,7 @@ pub fn select_region(
             logical_width: background.info.logical_width,
             logical_height: background.info.logical_height,
             configured: false,
-            frame_pending: false,
+            frame_pending: None,
             redraw_pending: true,
             with_cursor: background.with_cursor,
             without_cursor: background.without_cursor,
@@ -331,7 +356,10 @@ pub fn select_region(
         event_loop
             .dispatch(timeout, &mut state)
             .map_err(|err| Error::Wayland(format!("selector dispatch: {err}")))?;
-        if state.scroll_due() {
+        if state
+            .next_scroll_tick()
+            .is_some_and(|tick| Instant::now() >= tick)
+        {
             state.capture_scroll_frame(capture, &qh);
         }
     }
@@ -341,7 +369,10 @@ pub fn select_region(
     if state.cancelled {
         return Ok(None);
     }
-    Ok(state.result)
+    Ok(state.result.map(|image| SelectedCapture {
+        image,
+        float: state.float == FloatMode::Requested,
+    }))
 }
 
 impl SelectorState {
@@ -400,7 +431,7 @@ impl SelectorState {
         // Pointer motion can arrive much faster than a full-screen software render.  Submitting
         // one buffer for every event starves the event queue and can make the compositor close
         // the client.  Keep only the newest state and render it on the next compositor frame.
-        if self.surfaces[index].frame_pending {
+        if self.surfaces[index].frame_pending.is_some() {
             self.surfaces[index].redraw_pending = true;
             return;
         }
@@ -447,7 +478,7 @@ impl SelectorState {
             .wl_surface()
             .frame(qh, FrameCallbackData(surface.layer.wl_surface().clone()));
         surface.layer.commit();
-        surface.frame_pending = true;
+        surface.frame_pending = Some(self.phase);
         surface.redraw_pending = false;
         surface.buffers.push_back(buffer);
         while surface.buffers.len() > 3 {
@@ -511,6 +542,7 @@ impl SelectorState {
                         self.no_confirm,
                         self.scroll_requested,
                         self.magnifier,
+                        self.float,
                         self.theme,
                     );
                 }
@@ -574,6 +606,7 @@ impl SelectorState {
                             bar,
                             scroll.kept,
                             scroll.stitcher.as_ref().map_or(0, Stitcher::rows),
+                            self.float,
                             self.theme,
                         );
                     }
@@ -649,6 +682,7 @@ impl SelectorState {
                 local_region.width.max(1) as u32,
                 local_region.height.max(1) as u32,
             ),
+            self.float,
         );
         self.scroll = Some(ScrollState {
             region: global,
@@ -656,7 +690,7 @@ impl SelectorState {
             bar,
             output: self.outputs[index].clone(),
             interval: self.interval,
-            next_tick: Instant::now(),
+            next_tick: None,
             stitcher: None,
             kept: 0,
             previous_signature: Vec::new(),
@@ -705,29 +739,19 @@ impl SelectorState {
         }
     }
 
-    fn scroll_due(&self) -> bool {
-        self.phase == Phase::Scroll
-            && self.scroll.as_ref().is_some_and(|scroll| {
-                Instant::now() >= scroll.next_tick
-                    && !scroll.stitcher.as_ref().is_some_and(Stitcher::is_full)
-            })
+    fn next_scroll_tick(&self) -> Option<Instant> {
+        let scroll = self.scroll.as_ref()?;
+        if scroll.stitcher.as_ref().is_some_and(Stitcher::is_full) {
+            return None;
+        }
+        scroll.next_tick
     }
 
     fn dispatch_timeout(&self) -> Duration {
         let default = Duration::from_millis(10);
-        if self.phase != Phase::Scroll {
-            return default;
-        }
-        let Some(scroll) = &self.scroll else {
-            return default;
-        };
-        if scroll.stitcher.as_ref().is_some_and(Stitcher::is_full) {
-            return default;
-        }
-        scroll
-            .next_tick
-            .saturating_duration_since(Instant::now())
-            .min(default)
+        self.next_scroll_tick().map_or(default, |tick| {
+            tick.saturating_duration_since(Instant::now()).min(default)
+        })
     }
 
     fn capture_scroll_frame(&mut self, capture: &mut dyn CaptureSource, qh: &QueueHandle<Self>) {
@@ -748,7 +772,7 @@ impl SelectorState {
             }
             Err(error) => {
                 scroll.failures += 1;
-                scroll.next_tick = Instant::now() + scroll.interval;
+                scroll.next_tick = Some(Instant::now() + scroll.interval);
                 if scroll.failures >= 5 {
                     self.error = Some(error);
                     self.running = false;
@@ -756,7 +780,7 @@ impl SelectorState {
                 return;
             }
         };
-        scroll.next_tick = Instant::now() + scroll.interval;
+        scroll.next_tick = Some(Instant::now() + scroll.interval);
 
         let stitcher = scroll
             .stitcher
@@ -776,7 +800,7 @@ impl SelectorState {
         // Match DMS: while content is moving, capture again at compositor speed. The configured
         // interval only paces frames while the page is idle.
         if !duplicate {
-            scroll.next_tick = Instant::now();
+            scroll.next_tick = Some(Instant::now());
         }
 
         let added = if duplicate && scroll.unmatched {
@@ -830,6 +854,24 @@ impl SelectorState {
             if let Some(index) = self.selection.surface {
                 self.redraw(index, qh);
             }
+        }
+    }
+
+    fn request_float(&mut self, qh: &QueueHandle<Self>) {
+        if self.float == FloatMode::Unavailable {
+            return;
+        }
+        self.float = FloatMode::Requested;
+        if self.phase == Phase::Scroll {
+            self.finish_scroll();
+        } else if self.selection.present
+            && !self.selection.dragging
+            && !self.scroll_requested
+            && !self.no_confirm
+        {
+            self.capture_static_selection();
+        } else {
+            self.redraw_all(qh);
         }
     }
 
@@ -1330,7 +1372,14 @@ impl CompositorHandler for SelectorState {
         else {
             return;
         };
-        self.surfaces[index].frame_pending = false;
+        let drawn_phase = self.surfaces[index].frame_pending.take();
+        if drawn_phase == Some(Phase::Scroll)
+            && self.selection.surface == Some(index)
+            && let Some(scroll) = &mut self.scroll
+        {
+            // Start sampling only after the compositor has drawn the transparent selection.
+            scroll.next_tick.get_or_insert_with(Instant::now);
+        }
         if self.surfaces[index].redraw_pending {
             self.redraw(index, qh);
         }
@@ -1491,16 +1540,18 @@ impl PointerHandler for SelectorState {
                 PointerEventKind::Press { button, .. } if button == LEFT_BUTTON => {
                     match self.phase {
                         Phase::Scroll => {
-                            let hit = self
-                                .scroll
-                                .as_ref()
-                                .and_then(|scroll| scroll.bar)
-                                .map_or(0, |bar| scroll_bar_hit(bar, event.position));
-                            if hit == 1 {
-                                self.finish_scroll();
-                            } else if hit == 2 {
-                                self.cancelled = true;
-                                self.running = false;
+                            let action =
+                                self.scroll.as_ref().and_then(|scroll| scroll.bar).and_then(
+                                    |bar| scroll_bar_hit(bar, event.position, self.float),
+                                );
+                            match action {
+                                Some(ScrollAction::Done) => self.finish_scroll(),
+                                Some(ScrollAction::Float) => self.request_float(qh),
+                                Some(ScrollAction::Cancel) => {
+                                    self.cancelled = true;
+                                    self.running = false;
+                                }
+                                None => {}
                             }
                         }
                         Phase::Select => {
@@ -1521,12 +1572,15 @@ impl PointerHandler for SelectorState {
                     }
                 }
                 PointerEventKind::Release { button, .. }
-                    if button == LEFT_BUTTON && self.phase == Phase::Select =>
+                    if button == LEFT_BUTTON
+                        && self.phase == Phase::Select
+                        && self.selection.dragging =>
                 {
                     self.selection.dragging = false;
-                    self.redraw_all(qh);
                     if self.no_confirm || self.scroll_requested {
                         self.confirm_selection(qh);
+                    } else {
+                        self.redraw_all(qh);
                     }
                 }
                 PointerEventKind::Press { .. } if self.phase == Phase::Select => {
@@ -1584,6 +1638,7 @@ impl KeyboardHandler for SelectorState {
                 self.show_cursor = !self.show_cursor;
                 self.redraw_all(qh);
             }
+            Keysym::f | Keysym::F => self.request_float(qh),
             Keysym::Tab if self.magnifier => {
                 self.color_format = self.color_format.next();
                 self.redraw_all(qh);
@@ -1608,22 +1663,13 @@ impl KeyboardHandler for SelectorState {
     fn release_key(
         &mut self,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        event: KeyEvent,
+        _: KeyEvent,
     ) {
-        if !self.running || self.phase != Phase::Select || !self.selection.present {
-            return;
-        }
-        // Some compositors focus a newly mapped layer surface on the key press,
-        // so the matching release can be the first event delivered here.
-        if matches!(
-            event.keysym,
-            Keysym::Return | Keysym::KP_Enter | Keysym::space
-        ) {
-            self.confirm_selection(qh);
-        }
+        // The key that launched the selector may still be held when it gains focus.
+        // A release on its own must not confirm a restored selection.
     }
     fn update_modifiers(
         &mut self,
@@ -2354,6 +2400,7 @@ fn draw_hud(
     no_confirm: bool,
     scroll: bool,
     magnifier: bool,
+    float: FloatMode,
     theme: Theme,
 ) {
     let capture_key = if no_confirm || scroll {
@@ -2364,6 +2411,7 @@ fn draw_hud(
     let cursor_desc = if cursor { "hide cursor" } else { "show cursor" };
     let capture_desc = if scroll { "scroll" } else { "capture" };
     let mut items = vec![(capture_key, capture_desc), ("p", cursor_desc)];
+    items.extend(float.hint());
     if magnifier {
         items.push(("tab", "format"));
     }
@@ -2411,11 +2459,19 @@ fn draw_hint_items(data: &mut [u8], width: u32, height: u32, items: &[(&str, &st
     }
 }
 
-fn scroll_bar_geometry(width: u32, height: u32, avoid: PixelRect) -> Option<PixelRect> {
+fn scroll_bar_geometry(
+    width: u32,
+    height: u32,
+    avoid: PixelRect,
+    float: FloatMode,
+) -> Option<PixelRect> {
     if width == 0 || height == 0 {
         return None;
     }
-    let bar_width = 300.min(width);
+    let float_width = float
+        .hint()
+        .map_or(0, |hint| hint_items_width(&[hint]) + 18);
+    let bar_width = (300 + float_width).min(width);
     let bar_height = 24.min(height);
     let x = (width - bar_width) / 2;
     let bottom = (
@@ -2468,31 +2524,14 @@ fn draw_scroll_bar(
     bar: PixelRect,
     shots: usize,
     rows: usize,
+    float: FloatMode,
     theme: Theme,
 ) {
     draw_hint_bar_background(data, width, height, bar, theme);
-    let (done, cancel) = scroll_action_geometry(bar);
-    draw_hint_item(
-        data,
-        width,
-        height,
-        done.0,
-        bar.1 + 8,
-        "enter",
-        "done",
-        theme,
-    );
-    let mut text_x = draw_hint_item(
-        data,
-        width,
-        height,
-        cancel.0,
-        bar.1 + 8,
-        "esc",
-        "cancel",
-        theme,
-    );
-    text_x += 18;
+    let mut text_x = bar.0 + 12;
+    for (_, (key, desc), rect) in scroll_buttons(bar, float) {
+        text_x = draw_hint_item(data, width, height, rect.0, bar.1 + 8, key, desc, theme) + 18;
+    }
     draw_text(
         data,
         width,
@@ -2504,24 +2543,38 @@ fn draw_scroll_bar(
     );
 }
 
-fn scroll_bar_hit(bar: PixelRect, position: (f64, f64)) -> u8 {
-    let (x, y) = (position.0 as u32, position.1 as u32);
-    let (done, cancel) = scroll_action_geometry(bar);
-    if point_in_rect(x, y, done) {
-        return 1;
-    }
-    if point_in_rect(x, y, cancel) {
-        return 2;
-    }
-    0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollAction {
+    Done,
+    Float,
+    Cancel,
 }
 
-fn scroll_action_geometry(bar: PixelRect) -> (PixelRect, PixelRect) {
-    let done_width = bold_text_width("enter") + 6 + text_width("done");
-    let cancel_width = bold_text_width("esc") + 6 + text_width("cancel");
-    let done = (bar.0 + 12, bar.1, done_width, bar.3);
-    let cancel = (done.0 + done.2 + 18, bar.1, cancel_width, bar.3);
-    (done, cancel)
+fn scroll_bar_hit(bar: PixelRect, position: (f64, f64), float: FloatMode) -> Option<ScrollAction> {
+    let (x, y) = (position.0 as u32, position.1 as u32);
+    scroll_buttons(bar, float)
+        .find(|(_, _, rect)| point_in_rect(x, y, *rect))
+        .map(|(action, _, _)| action)
+}
+
+fn scroll_buttons(
+    bar: PixelRect,
+    float: FloatMode,
+) -> impl Iterator<Item = (ScrollAction, (&'static str, &'static str), PixelRect)> {
+    let mut x = bar.0 + 12;
+    [
+        Some((ScrollAction::Done, ("enter", "done"))),
+        float.hint().map(|hint| (ScrollAction::Float, hint)),
+        Some((ScrollAction::Cancel, ("esc", "cancel"))),
+    ]
+    .into_iter()
+    .flatten()
+    .map(move |(action, hint)| {
+        let width = hint_items_width(&[hint]);
+        let rect = (x, bar.1, width, bar.3);
+        x += width + 18;
+        (action, hint, rect)
+    })
 }
 
 fn point_in_rect(x: u32, y: u32, rect: (u32, u32, u32, u32)) -> bool {
@@ -3014,25 +3067,21 @@ mod tests {
     }
     #[test]
     fn toolbar_hit_testing() {
-        let bar = scroll_bar_geometry(800, 600, (200, 100, 400, 200)).unwrap();
-        let (done, cancel) = scroll_action_geometry(bar);
-        assert_eq!(
-            scroll_bar_hit(
-                bar,
-                ((done.0 + done.2 / 2) as f64, (done.1 + done.3 / 2) as f64)
-            ),
-            1
-        );
-        assert_eq!(
-            scroll_bar_hit(
-                bar,
-                (
-                    (cancel.0 + cancel.2 / 2) as f64,
-                    (cancel.1 + cancel.3 / 2) as f64
-                )
-            ),
-            2
-        );
+        use ScrollAction::{Cancel, Done, Float};
+        for (mode, expected) in [
+            (FloatMode::Available, vec![Done, Float, Cancel]),
+            (FloatMode::Requested, vec![Done, Float, Cancel]),
+            (FloatMode::Unavailable, vec![Done, Cancel]),
+        ] {
+            let bar = scroll_bar_geometry(800, 600, (200, 100, 400, 200), mode).unwrap();
+            let hits: Vec<_> = scroll_buttons(bar, mode)
+                .map(|(_, _, (x, y, w, h))| {
+                    scroll_bar_hit(bar, ((x + w / 2) as f64, (y + h / 2) as f64), mode).unwrap()
+                })
+                .collect();
+            assert_eq!(hits, expected);
+            assert_eq!(scroll_bar_hit(bar, (0.0, 0.0), mode), None);
+        }
     }
 
     #[test]
@@ -3045,8 +3094,9 @@ mod tests {
             accent: [81, 151, 221, 255],
         };
         let mut pixels = vec![0; width as usize * height as usize * 4];
-        let bar = scroll_bar_geometry(width, height, (50, 10, 100, 30)).unwrap();
-        draw_scroll_bar(&mut pixels, width, height, bar, 12, 3456, theme);
+        let mode = FloatMode::Available;
+        let bar = scroll_bar_geometry(width, height, (50, 10, 100, 30), mode).unwrap();
+        draw_scroll_bar(&mut pixels, width, height, bar, 12, 3456, mode, theme);
         let corner = (bar.1 as usize * width as usize + bar.0 as usize) * 4;
         let background =
             ((bar.1 + bar.3 / 2) as usize * width as usize + (bar.0 + bar.2 / 2) as usize) * 4;
@@ -3058,14 +3108,17 @@ mod tests {
     #[test]
     fn scroll_bar_moves_above_a_bottom_capture_region() {
         let capture = (100, 450, 600, 140);
-        let bar = scroll_bar_geometry(800, 600, capture).unwrap();
+        let bar = scroll_bar_geometry(800, 600, capture, FloatMode::Available).unwrap();
         assert_eq!(bar.1, 24);
         assert!(!rects_overlap(bar, expand_rect(capture, 800, 600, 3)));
     }
 
     #[test]
     fn scroll_bar_is_hidden_when_the_capture_region_fills_the_output() {
-        assert_eq!(scroll_bar_geometry(800, 600, (0, 0, 800, 600)), None);
+        assert_eq!(
+            scroll_bar_geometry(800, 600, (0, 0, 800, 600), FloatMode::Available),
+            None
+        );
     }
 
     #[test]

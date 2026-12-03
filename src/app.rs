@@ -14,7 +14,7 @@ use crate::{
     float,
     imagebuf::ImageBuffer,
     integration, ocr,
-    overlay::{self, Background, SelectorMode, SelectorOptions},
+    overlay::{self, Background, FloatMode, SelectedCapture, SelectorMode, SelectorOptions},
     state,
     wayland::WaylandCapture,
 };
@@ -59,7 +59,6 @@ impl Application {
 
     pub fn run(self) -> Result<()> {
         let command = self.cli.command();
-        let place_at_region = matches!(&command, Command::Region | Command::Scroll { .. });
         if command == Command::List {
             return self.list_outputs();
         }
@@ -82,43 +81,51 @@ impl Application {
             Command::Window => {
                 let captured = self.capture_window()?;
                 clipboard_already_set = captured.clipboard_already_set;
-                Some(captured.image)
+                captured.image
             }
-            Command::Full => Some(self.capture_full()?),
-            Command::All => Some(self.capture_all()?),
+            Command::Full => self.capture_full()?,
+            Command::All => self.capture_all()?,
             Command::Output { name } => {
                 let name = self
                     .cli
                     .output_name(name.as_deref())
                     .ok_or(Error::MissingOutputName)?;
-                Some(self.capture_named(&name)?)
+                self.capture_named(&name)?
             }
-            Command::Region => self.capture_interactive(false, 45)?,
+            Command::Region => return self.run_interactive(false, 45),
             Command::Magnifier => unreachable!(),
-            Command::Scroll { interval } => self.capture_interactive(true, interval)?,
+            Command::Scroll { interval } => return self.run_interactive(true, interval),
             Command::Ocr { .. } => unreachable!(),
             Command::List => unreachable!(),
             Command::NotificationAction { .. } => unreachable!(),
         };
 
-        let Some(image) = image else {
-            if self.cli.json {
-                print_json(&Metadata {
-                    status: "aborted",
-                    path: None,
-                    width: None,
-                    height: None,
-                    scale: None,
-                    mime: None,
-                    error: Some("User cancelled selection"),
-                })?;
-            }
-            return Ok(());
+        self.finish_capture(image, clipboard_already_set, self.cli.float, false)
+    }
+
+    fn run_interactive(&self, scroll: bool, interval_ms: u64) -> Result<()> {
+        let float = if self.cli.stdout {
+            FloatMode::Unavailable
+        } else if self.cli.float {
+            FloatMode::Requested
+        } else {
+            FloatMode::Available
         };
-        let path = self.write_result(&image, clipboard_already_set)?;
-        if self.cli.float
-            && let Some(path) = path
-        {
+        let Some(selected) = self.capture_interactive(scroll, interval_ms, float)? else {
+            return self.selection_aborted();
+        };
+        self.finish_capture(selected.image, false, selected.float, true)
+    }
+
+    fn finish_capture(
+        &self,
+        image: ImageBuffer,
+        clipboard_already_set: bool,
+        float: bool,
+        place_at_region: bool,
+    ) -> Result<()> {
+        let path = self.write_result(&image, clipboard_already_set, float)?;
+        if float && let Some(path) = path {
             let output = if image.region.output.is_empty() {
                 self.backend.focused_output_name()
             } else {
@@ -145,20 +152,10 @@ impl Application {
         psm: Option<u8>,
     ) -> Result<()> {
         let paddle_models = ocr::ensure_available(engine, model_dir)?;
-        let Some(image) = self.capture_interactive(false, 45)? else {
-            if self.cli.json {
-                print_json(&Metadata {
-                    status: "aborted",
-                    path: None,
-                    width: None,
-                    height: None,
-                    scale: None,
-                    mime: None,
-                    error: Some("User cancelled selection"),
-                })?;
-            }
-            return Ok(());
+        let Some(selected) = self.capture_interactive(false, 45, FloatMode::Unavailable)? else {
+            return self.selection_aborted();
         };
+        let image = selected.image;
         let text = ocr::recognize(engine, paddle_models.as_ref(), &image, language, psm)?;
         let copied = !self.cli.no_clipboard;
         if copied {
@@ -206,6 +203,7 @@ impl Application {
             backgrounds,
             SelectorOptions {
                 mode: SelectorMode::Magnifier,
+                float: FloatMode::Unavailable,
                 no_confirm: false,
                 scroll: false,
                 interval: Duration::from_millis(45),
@@ -294,7 +292,27 @@ impl Application {
         compose_outputs(captured)
     }
 
-    fn capture_interactive(&self, scroll: bool, interval_ms: u64) -> Result<Option<ImageBuffer>> {
+    fn selection_aborted(&self) -> Result<()> {
+        if self.cli.json {
+            print_json(&Metadata {
+                status: "aborted",
+                path: None,
+                width: None,
+                height: None,
+                scale: None,
+                mime: None,
+                error: Some("User cancelled selection"),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn capture_interactive(
+        &self,
+        scroll: bool,
+        interval_ms: u64,
+        float: FloatMode,
+    ) -> Result<Option<SelectedCapture>> {
         if self.cli.reset {
             state::reset_last_region()?;
         }
@@ -313,14 +331,19 @@ impl Application {
                 without_cursor,
             });
         }
-        let mut image = overlay::select_region(
+        let selected = overlay::select_region(
             backgrounds,
             SelectorOptions {
                 mode: SelectorMode::Screenshot,
+                float,
                 no_confirm: self.cli.no_confirm,
                 scroll,
                 interval: Duration::from_millis(interval_ms),
-                initial: state::load_last_region(),
+                initial: if float == FloatMode::Requested {
+                    Default::default()
+                } else {
+                    state::load_last_region()
+                },
                 show_cursor: self.cli.cursor.enabled(),
                 magnifier: self.cli.magnifier,
                 zoom: self.cli.zoom(),
@@ -328,16 +351,17 @@ impl Application {
             },
             &mut capture,
         )?;
-        if let Some(image) = &mut image {
-            state::save_last_region(image.region.clone())?;
+        if let Some(capture) = &selected {
+            state::save_last_region(capture.image.region.clone())?;
         }
-        Ok(image)
+        Ok(selected)
     }
 
     fn write_result(
         &self,
         image: &ImageBuffer,
         clipboard_already_set: bool,
+        float: bool,
     ) -> Result<Option<PathBuf>> {
         if self.cli.stdout {
             let stdout = io::stdout();
@@ -381,7 +405,7 @@ impl Application {
         } else {
             println!("{path_text}");
         }
-        if !self.cli.no_notify && !self.cli.float {
+        if !self.cli.no_notify && !float {
             integration::notify_success(&path, copied);
         }
         Ok(Some(path))
