@@ -1577,7 +1577,7 @@ impl PointerHandler for SelectorState {
                         && self.selection.dragging =>
                 {
                     self.selection.dragging = false;
-                    if self.no_confirm || self.scroll_requested {
+                    if self.no_confirm {
                         self.confirm_selection(qh);
                     } else {
                         self.redraw_all(qh);
@@ -2403,8 +2403,10 @@ fn draw_hud(
     float: FloatMode,
     theme: Theme,
 ) {
-    let capture_key = if no_confirm || scroll {
+    let capture_key = if no_confirm {
         "release"
+    } else if scroll {
+        "space"
     } else {
         "enter"
     };
